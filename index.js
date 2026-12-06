@@ -1,3 +1,6 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import express from 'express';
 import cors from 'cors';
 import QRCode from 'qrcode';
@@ -27,6 +30,33 @@ let rechazos405 = 0;
 let ultimoCodigo = null;
 let proximoIntento = null;
 
+// Una sesión revocada se conserva como respaldo. El puntero se publica de forma atómica.
+const punteroSesion = join(carpetaSesion, 'sesion-activa.txt');
+let renovacionManual = null;
+let ultimaPeticionQR = 0;
+let necesitaSesionNueva = false;
+let renovadaSinVincular = false;
+
+async function cargarAutenticacion() {
+    await mkdir(carpetaSesion, { recursive: true, mode: 0o700 });
+    if (necesitaSesionNueva) {
+        const nueva = await mkdtemp(join(carpetaSesion, 'vinculo-'));
+        const temporal = join(carpetaSesion, '.' + basename(nueva) + '.tmp');
+        await writeFile(temporal, basename(nueva), { mode: 0o600 });
+        await rename(temporal, punteroSesion);
+        necesitaSesionNueva = false;
+    }
+    let ruta = carpetaSesion;
+    try {
+        const nombre = (await readFile(punteroSesion, 'utf8')).trim();
+        if (!/^vinculo-[a-zA-Z0-9]{6}$/.test(nombre)) throw new Error('Puntero de sesión inválido.');
+        ruta = join(carpetaSesion, nombre);
+    } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+    }
+    return useMultiFileAuthState(ruta);
+}
+
 async function obtenerVersion() {
     if (versionWeb && Date.now() < versionWeb.vence) return versionWeb.version;
 
@@ -43,19 +73,24 @@ async function obtenerVersion() {
 }
 
 const cierresDefinitivos = new Map([
-    [DisconnectReason.loggedOut, 'Sesión desvinculada. Para generar otro QR, use una carpeta nueva en WA_AUTH_DIR y reinicie.'],
+    [DisconnectReason.loggedOut, 'WhatsApp rechazó también la sesión nueva. Revise Dispositivos vinculados y los logs antes de reintentar.'],
     [DisconnectReason.connectionReplaced, 'Otra conexión reemplazó esta sesión. Revise cuál instancia debe usarla.'],
     [DisconnectReason.forbidden, 'WhatsApp denegó el acceso. Revise la cuenta antes de reconectar.'],
     [DisconnectReason.multideviceMismatch, 'La configuración de dispositivos vinculados es incompatible. Revise la vinculación.'],
     [DisconnectReason.badSession, 'Revise el estado y los permisos de la carpeta de sesión antes de reiniciar.']
 ]);
 
-function programarReconexion(codigo) {
+function programarReconexion(codigo, inmediata = false) {
     if (reintento) return;
     estadoWhatsapp = 'desconectado';
     qrActual = '';
     ultimoCodigo = codigo;
-    if (cierresDefinitivos.has(codigo)) {
+    const renovar = codigo === DisconnectReason.loggedOut && !renovadaSinVincular;
+    if (renovar) {
+        necesitaSesionNueva = true;
+        renovadaSinVincular = true;
+        console.log('Sesión desvinculada. Se solicitará un nuevo QR.');
+    } else if (cierresDefinitivos.has(codigo)) {
         console.warn('WhatsApp cerró la conexión (%s). %s', codigo, cierresDefinitivos.get(codigo));
         return;
     }
@@ -70,7 +105,7 @@ function programarReconexion(codigo) {
     } else {
         rechazos405 = 0;
     }
-    if (codigo === DisconnectReason.restartRequired && fallos === 1) espera = 250;
+    if (inmediata || renovar || (codigo === DisconnectReason.restartRequired && fallos === 1)) espera = 250;
 
     proximoIntento = new Date(Date.now() + espera).toISOString();
     console.warn('WhatsApp desconectado (%s). Próximo intento en %s s.', codigo ?? 'sin código', espera / 1000);
@@ -130,9 +165,10 @@ async function recibirMensajes(socket, { messages, type }) {
 async function iniciarConexion() {
     try {
         // Terminar cualquier escritura del enlace anterior antes de releer credenciales (p. ej. tras 515).
+        estadoWhatsapp = 'iniciando';
         await guardadoPendiente;
         const [{ state, saveCreds }, version] = await Promise.all([
-            useMultiFileAuthState(carpetaSesion), obtenerVersion()
+            cargarAutenticacion(), obtenerVersion()
         ]);
         const socket = makeWASocket({
             auth: state, version, browser: Browsers.macOS('Chrome'), logger,
@@ -154,10 +190,13 @@ async function iniciarConexion() {
                 socketActivo = null;
                 const error = lastDisconnect?.error;
                 if (error?.message) console.warn('Detalle del cierre:', error.message);
-                programarReconexion(error?.output?.statusCode ?? null);
+                const manual = renovacionManual === socket;
+                renovacionManual = null;
+                programarReconexion(error?.output?.statusCode ?? null, manual);
             } else if (connection === 'open') {
                 generacionQr++;
                 estadoWhatsapp = 'conectado';
+                renovadaSinVincular = false;
                 qrActual = '';
                 fallos = rechazos405 = 0;
                 ultimoCodigo = null;
@@ -195,6 +234,40 @@ app.get('/', (_req, res) => {
         api: 'online', whatsapp: estadoWhatsapp, qr: qrActual, pendientes: mensajesPendientes.length,
         ultimoCodigo, proximoIntento
     });
+});
+
+// Esta operación solo se acepta desde el servidor PHP con el secreto configurado.
+app.post('/qr/renovar', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const secreto = process.env.WA_QR_TOKEN;
+    const recibido = req.get('Authorization') || '';
+    const hash = valor => createHash('sha256').update(valor).digest();
+    if (!secreto || !timingSafeEqual(hash(recibido), hash('Bearer ' + secreto))) {
+        return res.status(403).json({ mensaje: 'Revise la clave de renovación del panel y Render.' });
+    }
+    if (estadoWhatsapp === 'conectado' || socketActivo?.authState?.creds?.me) {
+        return res.status(409).json({ mensaje: 'WhatsApp ya está vinculado.' });
+    }
+    if (Date.now() - ultimaPeticionQR < 5000 || renovacionManual || reintento || estadoWhatsapp === 'iniciando') {
+        return res.status(202).json({ mensaje: 'Solicitud en curso. Espere el nuevo QR.' });
+    }
+    if (estadoWhatsapp === 'desconectado' && ultimoCodigo === DisconnectReason.loggedOut) {
+        ultimaPeticionQR = Date.now();
+        renovadaSinVincular = false;
+        programarReconexion(DisconnectReason.loggedOut);
+    } else if (estadoWhatsapp === 'esperando_qr' && socketActivo) {
+        ultimaPeticionQR = Date.now();
+        renovacionManual = socketActivo;
+        try {
+            await socketActivo.end(new Error('El panel solicitó un nuevo QR.'));
+        } catch {
+            renovacionManual = null;
+            return res.status(503).json({ mensaje: 'Falló la renovación. Consulte el estado de WhatsApp.' });
+        }
+    } else {
+        return res.status(409).json({ mensaje: 'Revise los logs antes de renovar esta sesión.' });
+    }
+    return res.status(202).json({ mensaje: 'Solicitando un nuevo QR a WhatsApp…' });
 });
 
 app.get('/recibir-nuevos', (_req, res) => {
